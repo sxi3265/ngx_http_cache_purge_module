@@ -2207,7 +2207,14 @@ ngx_http_cache_purge_owner_deliver(ngx_http_cache_purge_owner_t *o)
     switch (o->operation) {
     case NGX_HTTP_CACHE_PURGE_OWNER_OPEN:
         o->opened = o->result == 0;
-        o->next_at = ngx_current_msec + (o->opened ? 0 : 1000);
+        o->next_at = ngx_current_msec;
+        if (o->result == NGX_HTTP_CACHE_ROCKSDB_BUSY) {
+            o->next_at += 100;
+
+        } else if (!o->opened) {
+            o->next_at += 1000;
+        }
+
         if (o->opened) {
             o->restoring = 1;
             o->pending = 1;

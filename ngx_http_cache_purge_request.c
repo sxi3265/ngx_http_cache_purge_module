@@ -40,9 +40,13 @@
 #endif
 
 
+#define NGX_HTTP_CACHE_PURGE_READY_DELAY  50
+
+
 typedef struct {
     ngx_http_request_t              *request;
     ngx_http_cache_purge_message_t  *message;
+    ngx_http_cache_t                *uncached;
     ngx_http_cache_purge_job_t       job;
     ngx_http_cache_purge_entry_t    *identity;
     ngx_event_t                      event;
@@ -54,7 +58,7 @@ typedef struct {
     uint64_t                         incoming;
     ngx_uint_t                       incoming_action;
     ngx_uint_t                       parsed;
-    ngx_uint_t                       status;
+    ngx_uint_t                       command;
     ngx_uint_t                       retry;
     ngx_uint_t                       header_only;
     ngx_uint_t                       resume;
@@ -96,6 +100,8 @@ static ngx_int_t ngx_http_cache_purge_send_response(ngx_http_request_t *r,
 static void ngx_http_cache_purge_id(ngx_str_t id,
     ngx_http_cache_rocksdb_bytes_t namespace_value, u_char output[16]);
 static ngx_int_t ngx_http_cache_purge_id_valid(ngx_str_t id);
+static ngx_int_t ngx_http_cache_purge_enqueue(
+    ngx_http_cache_purge_main_conf_t *main, ngx_http_cache_purge_ctx_t *ctx);
 static ngx_int_t ngx_http_cache_purge_submit(ngx_http_request_t *r,
     ngx_http_cache_purge_ctx_t *ctx, ngx_uint_t type);
 static ngx_uint_t ngx_http_cache_purge_flag_possible(
@@ -614,6 +620,12 @@ ngx_http_cache_purge_early_guard(ngx_http_request_t *r, time_t started,
         return NGX_OK;
     }
 
+    if (!ngx_http_cache_purge_state_ready(&main->state)
+        && ngx_http_cache_purge_get_protocol(r) != NGX_DECLINED)
+    {
+        return NGX_DECLINED;
+    }
+
     ctx = ngx_http_get_module_ctx(r, ngx_http_cache_purge_module);
     if (ctx != NULL && ctx->incoming) {
         return NGX_DECLINED;
@@ -654,12 +666,12 @@ static ngx_int_t
 ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
-    ngx_http_cache_purge_main_conf_t  *main;
 #if (NGX_HTTP_CACHE_PURGE_CORE)
-    ngx_int_t          purged;
-    ngx_http_cache_t  *cache;
-
+    ngx_int_t                          purged;
+    ngx_http_cache_t                  *cache;
 #endif
+    ngx_http_cache_purge_ctx_t        *ctx;
+    ngx_http_cache_purge_main_conf_t  *main;
 
     *v = ngx_http_variable_null_value;
 
@@ -691,6 +703,25 @@ ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
         main->finalize[data] = r->upstream->finalize_request;
         r->upstream->finalize_request = ngx_http_cache_purge_finalize_request;
     }
+
+    if (data == 0 && ngx_http_cache_purge_parse_propagation(r) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (r->cache != NULL && r->upstream->cache_status == 0
+        && !ngx_http_cache_purge_state_ready(&main->state))
+    {
+        ctx = ngx_http_cache_purge_get_ctx(r);
+        if (ctx == NULL) {
+            return NGX_ERROR;
+        }
+
+        ctx->uncached = r->cache;
+        *v = ngx_http_variable_true_value;
+
+        return NGX_OK;
+    }
+
 #if (NGX_HTTP_CACHE_PURGE_CORE)
     cache = r->cache;
 
@@ -700,9 +731,6 @@ ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
         cache->purged |= purged == 1;
     }
 #endif
-    if (data == 0 && ngx_http_cache_purge_parse_propagation(r) != NGX_OK) {
-        return NGX_ERROR;
-    }
 
     return NGX_OK;
 }
@@ -767,6 +795,15 @@ ngx_http_cache_purge_create_request(ngx_http_request_t *r)
     }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_cache_purge_module);
+
+    if (r->cache != NULL && ctx != NULL && ctx->uncached == r->cache) {
+        /* A native bypass can still store the response.  This miss cannot. */
+        r->upstream->cacheable = 0;
+        r->upstream->cache_status = NGX_HTTP_CACHE_MISS;
+        r->cache = NULL;
+
+        return main->create[protocol](r);
+    }
 
     if (r != r->main && r->cache != NULL
         && (r->post_subrequest == NULL
@@ -1466,6 +1503,26 @@ ngx_http_cache_purge_poll_handler(ngx_event_t *event)
     ctx = event->data;
     r = ctx->request;
     main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
+
+    if (ctx->message == NULL) {
+        if ((ngx_msec_int_t) (ngx_current_msec - ctx->deadline) >= 0) {
+            ngx_http_finalize_request(r, NGX_HTTP_SERVICE_UNAVAILABLE);
+            return;
+        }
+
+        rc = ngx_http_cache_purge_enqueue(main, ctx);
+
+        if (rc == NGX_AGAIN) {
+            ngx_add_timer(event, NGX_HTTP_CACHE_PURGE_READY_DELAY);
+            return;
+        }
+
+        if (rc != NGX_OK) {
+            ngx_http_finalize_request(r, rc);
+            return;
+        }
+    }
+
     rc = ngx_http_cache_purge_state_poll(&main->state, &ctx->message, &result,
                                          &job);
 
@@ -1514,8 +1571,37 @@ ngx_http_cache_purge_poll_handler(ngx_event_t *event)
         job.done ? "done" : "pending", job.done ? "true" : "false",
         job.visited, job.affected, (ngx_uint_t) job.error);
     body.len = p - body.data;
-    rc = ngx_http_cache_purge_send_response(r, ctx->status, body);
+    status = ctx->command == NGX_HTTP_CACHE_PURGE_SUBMIT ? NGX_HTTP_ACCEPTED :
+                                                           NGX_HTTP_OK;
+    rc = ngx_http_cache_purge_send_response(r, status, body);
     ngx_http_finalize_request(r, rc);
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_enqueue(ngx_http_cache_purge_main_conf_t *main,
+    ngx_http_cache_purge_ctx_t *ctx)
+{
+    ngx_int_t  rc;
+
+    if (!ngx_http_cache_purge_state_ready(&main->state)) {
+        return NGX_AGAIN;
+    }
+
+    if (ctx->command == NGX_HTTP_CACHE_PURGE_SUBMIT) {
+        ctx->job.retain_until = (uint64_t) ngx_time()
+                                + (main->propagation + 999) / 1000;
+    }
+
+    rc = ngx_http_cache_purge_state_enqueue(&main->state, ctx->command,
+                                            &ctx->job, &ctx->message);
+
+    if (rc != NGX_OK) {
+        return rc == NGX_DECLINED ? NGX_HTTP_CONFLICT :
+                                    NGX_HTTP_SERVICE_UNAVAILABLE;
+    }
+
+    return NGX_OK;
 }
 
 
@@ -1527,28 +1613,24 @@ ngx_http_cache_purge_submit(ngx_http_request_t *r,
     ngx_http_cache_purge_main_conf_t  *main;
 
     main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
-
-    if (main->path == NULL || !ngx_http_cache_purge_state_ready(&main->state))
-    {
+    if (main->path == NULL) {
         return NGX_HTTP_SERVICE_UNAVAILABLE;
     }
 
-    rc = ngx_http_cache_purge_state_enqueue(&main->state, type, &ctx->job,
-                                            &ctx->message);
+    ctx->command = type;
 
-    if (rc != NGX_OK) {
-        return rc == NGX_DECLINED ? NGX_HTTP_CONFLICT :
-                                    NGX_HTTP_SERVICE_UNAVAILABLE;
+    rc = ngx_http_cache_purge_enqueue(main, ctx);
+    if (rc != NGX_OK && rc != NGX_AGAIN) {
+        return rc;
     }
 
-    ctx->status =
-        type == NGX_HTTP_CACHE_PURGE_SUBMIT ? NGX_HTTP_ACCEPTED : NGX_HTTP_OK;
     ctx->deadline = ngx_current_msec + 10000;
     ctx->event.handler = ngx_http_cache_purge_poll_handler;
     r->main->count++;
     r->read_event_handler = ngx_http_test_reading;
     r->write_event_handler = ngx_http_request_empty_handler;
-    ngx_add_timer(&ctx->event, 1);
+    ngx_add_timer(&ctx->event, (rc == NGX_AGAIN) ?
+                               NGX_HTTP_CACHE_PURGE_READY_DELAY : 1);
 
     return NGX_DONE;
 }
@@ -1563,7 +1645,6 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
     ngx_uint_t                         i, enabled;
     ngx_http_cache_purge_ctx_t        *ctx;
     ngx_http_cache_purge_entry_t       entry;
-    ngx_http_cache_purge_main_conf_t  *main;
     u_char                             random[16];
 
     if (!ngx_http_cache_purge_equal(r->method_name, "PURGE")) {
@@ -1760,9 +1841,6 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
     }
 
     ctx->job.issued = issued / 1000;
-    main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
-    ctx->job.retain_until =
-        (uint64_t) ngx_time() + (main->propagation + 999) / 1000;
     ngx_http_cache_purge_id(ctx->operation_id, ctx->job.select.namespace_value,
                             ctx->job.id);
     rc = ngx_http_cache_purge_submit(r, ctx, NGX_HTTP_CACHE_PURGE_SUBMIT);

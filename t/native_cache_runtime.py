@@ -9,17 +9,18 @@ import io
 import json
 import os
 import re
-from pathlib import Path
 import signal
 import socket
 import socketserver
 import struct
 import subprocess
 import sys
-import tempfile
 import tarfile
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from urllib.parse import urlsplit
 
 parser = argparse.ArgumentParser()
@@ -337,6 +338,14 @@ if args.public_module:
             proxy_set_header X-Cache-Purge-Action $cache_purge_propagation_action;'''
     api_config = 'location /management/ { cache_purge_api; cache_key_namespace $http_x_test_namespace; }'
     api_config += f'''
+        location = /unmanaged {{
+            proxy_cache_purge off;
+            proxy_cache test;
+            proxy_cache_key $uri;
+            proxy_cache_valid 200 1h;
+            proxy_pass http://127.0.0.1:{origin.server_port};
+            add_header X-Cache $upstream_cache_status always;
+        }}
         location = /memory-error {{
             proxy_cache_purge on;
             proxy_cache test;
@@ -763,6 +772,11 @@ try:
     hit()
     checks.append('304 reuses the same inode and clears in-memory purged')
 
+    if args.public_module:
+        warm = ['/owner-ready'] + [f'/{proto}/owner-ready' for proto in protocol_servers]
+        for path in warm + ['/unmanaged']:
+            assert hit(path)['body'] == 'body-v1'
+
     purge('invalidate', '/item', 2)
     state['fail'] = True
     expired = cached.read_bytes()
@@ -770,8 +784,37 @@ try:
     assert process.wait(10) == 0
     if args.state:
         assert all((run / name).stat().st_size > 0 for name in ('purge.zone', 'cache.zone', 'cache2.zone'))
-    process = start()
-    ready()
+    if args.public_module:
+        with ThreadPoolExecutor(1) as pool:
+            with (run / 'store/index.lock').open('a+b') as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX)
+                process = start()
+                assert not json.loads(request('/management/capabilities')['body'])['ready']
+                failed = request('/item')
+                assert (failed['status'], failed['cache']) == (500, 'MISS'), failed
+                assert cached.read_bytes() == expired
+                state.update(fail=False, version=9)
+                unmanaged = request('/unmanaged')
+                assert (unmanaged['cache'], unmanaged['body']) == ('HIT', 'body-v1'), unmanaged
+                calls = len(state['calls']) + len(state['protocol_calls'])
+                for path in warm:
+                    for _ in range(2):
+                        response = request(path)
+                        assert (response['cache'], response['body']) == ('MISS', 'body-v9'), response
+                assert len(state['calls']) + len(state['protocol_calls']) == calls + 2 * len(warm)
+                pending = pool.submit(accepted, 'delete', '/unrelated-owner-test', 9100)
+                time.sleep(.15)
+                assert not pending.done(), 'purge acknowledged while the index store was locked'
+            assert pending.result(5)['status'] == 202
+        ready()
+        for path in warm:
+            response = request(path)
+            assert (response['cache'], response['body']) == ('HIT', 'body-v1'), response
+        state.update(fail=True, version=1)
+        checks.append('unready index forces managed MISS without stale or storage; purge waits for durable admission')
+    else:
+        process = start()
+        ready()
     response = request()
     if args.state:
         assert response['status'] == 500 and response['body'] == 'failure', response

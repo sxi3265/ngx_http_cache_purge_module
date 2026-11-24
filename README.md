@@ -514,6 +514,10 @@ Purge tasks are processed in the background. Ordinary cache HITs do not wait for
 
 A configuration reload (`nginx -s reload`) keeps the master process running and preserves state in unchanged cache and purge zones. A restart means stopping all nginx processes and then starting nginx again. This includes a graceful shutdown with `nginx -s quit`; forced termination, process crashes, and power loss are abnormal shutdowns.
 
+Until the index is ready, a cache lookup in a purge-enabled location goes to the origin with cache status `MISS`. The request does not serve stale content or store the response. Locations with purge disabled retain their configured cache behavior.
+
+A `PURGE` request or operation-status lookup waits for the index to become ready within its existing 10-second processing timeout. A `202` response still requires a durable submission. The capabilities endpoint reports readiness without waiting.
+
 Reloads and restarts reuse the persistent index and resume recorded pending tasks. Without native cache-zone persistence, completed Invalidate operations no longer enforce their stricter stale-response restriction after a restart; affected entries follow ordinary nginx stale policy. This applies even after a graceful shutdown. Use native cache-zone persistence together with `cache_purge_state_zone state=...` when both cache state and purge rules must survive an orderly restart.
 
 Missing-file records are collected in the background, retaining known TAG relationships for propagation. The management API exposes cumulative `index_cleanup.checked`, `index_cleanup.retained`, and `index_cleanup.errors` counters; these counters survive reloads with the same purge zone. Across a stop and start, they are retained when a saved purge zone is restored and otherwise reset.
