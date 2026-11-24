@@ -899,8 +899,18 @@ ngx_http_cache_purge_init(ngx_conf_t *cf)
     ngx_command_t                     *command;
     ngx_http_file_cache_t            **caches, **slot;
     ngx_http_cache_purge_main_conf_t  *main, *old;
+#if (NGX_HTTP_CACHE_EARLY_GUARD_REQUIRED)
+    ngx_http_upstream_main_conf_t     *umcf;
+#endif
 
     main = ngx_http_conf_get_module_main_conf(cf, ngx_http_cache_purge_module);
+
+#if (NGX_HTTP_CACHE_EARLY_GUARD_REQUIRED)
+    umcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_upstream_module);
+    umcf->cache_early_guard = ngx_http_cache_purge_early_guard;
+    main->state.early_zone = umcf->cache_early_zone;
+#endif
+
     old = NULL;
 
     if (cf->cycle->old_cycle != NULL && cf->cycle->old_cycle->conf_ctx != NULL

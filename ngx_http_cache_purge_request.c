@@ -579,6 +579,77 @@ ngx_http_cache_purge_match(ngx_http_request_t *r,
 }
 
 
+#if (NGX_HTTP_CACHE_EARLY_GUARD_REQUIRED)
+
+void
+ngx_http_cache_purge_early_id(const void *ns, size_t nslen, const void *url,
+    size_t len, u_char *id)
+{
+    ngx_md5_t  md5;
+
+    ngx_md5_init(&md5);
+    ngx_md5_update(&md5, &nslen, sizeof(nslen));
+
+    if (nslen) {
+        ngx_md5_update(&md5, ns, nslen);
+    }
+
+    ngx_md5_update(&md5, url, len);
+    ngx_md5_final(id, &md5);
+}
+
+
+ngx_int_t
+ngx_http_cache_purge_early_guard(ngx_http_request_t *r, time_t started,
+    u_char *id)
+{
+    ngx_str_t                          ns, url;
+    ngx_http_cache_purge_entry_t       entry;
+    ngx_http_cache_purge_match_t       match;
+    ngx_http_cache_purge_ctx_t        *ctx;
+    ngx_http_cache_purge_main_conf_t  *main;
+
+    main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
+    if (main->zone == NULL) {
+        return NGX_OK;
+    }
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_purge_module);
+    if (ctx != NULL && ctx->incoming) {
+        return NGX_DECLINED;
+    }
+
+    if (id != NULL) {
+        if (ngx_http_cache_key_get_url(r, &url) != NGX_OK
+            || ngx_http_cache_purge_get_key(r, NGX_HTTP_CACHE_PURGE_NAMESPACE,
+                                            &ns) != NGX_OK)
+        {
+            return NGX_DECLINED;
+        }
+
+        ngx_http_cache_purge_early_id(ns.data, ns.len, url.data, url.len, id);
+
+        return NGX_OK;
+    }
+
+    if (started <= 0) {
+        return NGX_DECLINED;
+    }
+
+    if (ngx_http_cache_purge_state_filtering(&main->state, started)
+        && (ngx_http_cache_purge_match(r, &entry, &match, 1) != NGX_OK
+            || (uint64_t) started < match.delete_before
+            || (uint64_t) started < match.invalidate_before))
+    {
+        return NGX_DECLINED;
+    }
+
+    return NGX_OK;
+}
+
+#endif
+
+
 static ngx_int_t
 ngx_http_cache_purge_guard_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)

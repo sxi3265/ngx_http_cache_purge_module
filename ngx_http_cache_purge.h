@@ -47,6 +47,9 @@ typedef struct {
     ngx_slab_pool_t                *pool;
     ngx_http_cache_purge_shared_t  *shared;
     ngx_socket_t                    channel[2];
+#if (NGX_HTTP_CACHE_EARLY_GUARD_REQUIRED)
+    ngx_shm_zone_t                 *early_zone;
+#endif
 } ngx_http_cache_purge_state_t;
 
 
@@ -223,6 +226,13 @@ typedef struct {
 
 
 extern ngx_module_t  ngx_http_cache_purge_module;
+
+#if (NGX_HTTP_CACHE_EARLY_GUARD_REQUIRED)
+void ngx_http_cache_purge_early_id(const void *ns, size_t nslen,
+    const void *url, size_t len, u_char *id);
+ngx_int_t ngx_http_cache_purge_early_guard(ngx_http_request_t *r,
+    time_t started, u_char *id);
+#endif
 
 ngx_int_t ngx_http_cache_key_get_url(ngx_http_request_t *r, ngx_str_t *value);
 ngx_int_t ngx_http_cache_purge_add_variables(ngx_conf_t *cf);

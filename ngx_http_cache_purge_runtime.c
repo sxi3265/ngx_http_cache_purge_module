@@ -643,6 +643,10 @@ static void
 ngx_http_cache_purge_state_publish(ngx_http_cache_purge_state_t *state,
     ngx_http_cache_purge_rule_t *rule, const ngx_http_cache_purge_job_t *job)
 {
+#if (NGX_HTTP_CACHE_EARLY_GUARD_REQUIRED)
+    u_char  id[NGX_HTTP_CACHE_KEY_LEN];
+#endif
+
     rule->retain_until = job->retain_until;
 
     if (!rule->published) {
@@ -650,6 +654,24 @@ ngx_http_cache_purge_state_publish(ngx_http_cache_purge_state_t *state,
         ngx_http_cache_purge_state_index(state);
         ngx_memory_barrier();
         (void) ngx_atomic_fetch_add(&state->shared->published, 1);
+
+#if (NGX_HTTP_CACHE_EARLY_GUARD_REQUIRED)
+        if (state->early_zone) {
+            if (rule->select.type == NGX_HTTP_CACHE_PURGE_SELECT_URL
+                || rule->select.type == NGX_HTTP_CACHE_PURGE_SELECT_KEY)
+            {
+                ngx_http_cache_purge_early_id(rule->select.namespace_value.data,
+                                              rule->select.namespace_value.len,
+                                              rule->select.value.data,
+                                              rule->select.value.len, id);
+
+                ngx_http_cache_early_invalidate(state->early_zone, id);
+
+            } else {
+                ngx_http_cache_early_invalidate(state->early_zone, NULL);
+            }
+        }
+#endif
     }
 
     ngx_http_cache_purge_state_local(state, rule, !job->done);
