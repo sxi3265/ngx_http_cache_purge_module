@@ -429,10 +429,11 @@ http {{
         path = '/ignore'
         hit('l2', path)
         time.sleep(1.05)
-        previous = len(state['calls'])
         result = request('l2', path, headers={'X-Ignore': '1',
             time_header: str(int(time.time() * 1000)), action_header: 'delete'})
-        assert result['cache'] == 'HIT' and len(state['calls']) == previous, result
+        assert result['cache'] == 'HIT', result
+        assert not any(call.get('X-Test-Request') == result['request_id']
+                       for call in state['calls']), result
         hit('l1', path)
         submit(path, 'delete')
         request('l1', path, headers={'X-Origin': '1'})
