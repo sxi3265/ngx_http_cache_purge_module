@@ -142,6 +142,8 @@ typedef struct ngx_http_cache_purge_owner_s  ngx_http_cache_purge_owner_t;
 ngx_int_t ngx_http_cache_purge_channel_init(ngx_cycle_t *cycle,
     ngx_http_cache_purge_state_t *state);
 void ngx_http_cache_purge_channel_close(void *data);
+ngx_uint_t ngx_http_cache_purge_store_ready(
+    ngx_http_cache_purge_state_t *state);
 ngx_uint_t ngx_http_cache_purge_state_ready(
     ngx_http_cache_purge_state_t *state);
 ngx_int_t ngx_http_cache_purge_owner_start(ngx_cycle_t *cycle,

@@ -40,7 +40,7 @@
 #endif
 
 
-#define NGX_HTTP_CACHE_PURGE_READY_DELAY  50
+#define NGX_HTTP_CACHE_PURGE_READY_DELAY  10
 
 
 typedef struct {
@@ -1564,10 +1564,12 @@ ngx_http_cache_purge_poll_handler(ngx_event_t *event)
     p = ngx_sprintf(
         p,
         "{\"operation_id\":\"%V\",\"effective\":true,"
-        "\"durable\":true,\"ready\":true,\"effective_at\":%uL,"
+        "\"durable\":true,\"ready\":%s,\"effective_at\":%uL,"
         "\"propagation_until\":%uL,\"cleanup\":{\"state\":\"%s\","
         "\"scan_done\":%s,\"visited\":%uL,\"affected\":%uL,\"error\":%ui}}",
-        &ctx->operation_id, job.issued * 1000, job.retain_until * 1000,
+        &ctx->operation_id,
+        ngx_http_cache_purge_state_ready(&main->state) ? "true" : "false",
+        job.issued * 1000, job.retain_until * 1000,
         job.done ? "done" : "pending", job.done ? "true" : "false",
         job.visited, job.affected, (ngx_uint_t) job.error);
     body.len = p - body.data;
@@ -1584,7 +1586,7 @@ ngx_http_cache_purge_enqueue(ngx_http_cache_purge_main_conf_t *main,
 {
     ngx_int_t  rc;
 
-    if (!ngx_http_cache_purge_state_ready(&main->state)) {
+    if (!ngx_http_cache_purge_store_ready(&main->state)) {
         return NGX_AGAIN;
     }
 
@@ -1595,6 +1597,9 @@ ngx_http_cache_purge_enqueue(ngx_http_cache_purge_main_conf_t *main,
 
     rc = ngx_http_cache_purge_state_enqueue(&main->state, ctx->command,
                                             &ctx->job, &ctx->message);
+    if (rc == NGX_AGAIN) {
+        return NGX_AGAIN;
+    }
 
     if (rc != NGX_OK) {
         return rc == NGX_DECLINED ? NGX_HTTP_CONFLICT :
@@ -1855,6 +1860,7 @@ ngx_http_cache_purge_api_handler(ngx_http_request_t *r)
 {
     u_char                            *p;
     ngx_str_t                          tail, body, namespace_value;
+    ngx_uint_t                         ready, management;
     ngx_http_cache_rocksdb_bytes_t     scope;
     ngx_http_cache_purge_ctx_t        *ctx;
     ngx_http_cache_purge_loc_conf_t   *conf;
@@ -1879,6 +1885,10 @@ ngx_http_cache_purge_api_handler(ngx_http_request_t *r)
     }
 
     if (ngx_http_cache_purge_equal(tail, "capabilities")) {
+        ready = main->path && ngx_http_cache_purge_state_ready(&main->state);
+        management = ready
+                     || (main->path
+                         && ngx_http_cache_purge_store_ready(&main->state));
         ngx_http_cache_purge_state_cleanup_stats(&main->state, stats);
         body.data = ngx_pnalloc(r->pool, 512);
 
@@ -1889,12 +1899,11 @@ ngx_http_cache_purge_api_handler(ngx_http_request_t *r)
         p = ngx_sprintf(
             body.data,
             "{\"version\":\"ngx-http-cache-purge/v3\",\"ready\":%s,"
+            "\"management_ready\":%s,"
             "\"authentication\":\"nginx-configuration\",\"json_submit\":false,"
             "\"propagation_timeout_ms\":%M,\"index_cleanup\":{"
             "\"checked\":%uL,\"retained\":%uL,\"errors\":%uL}}",
-            main->path && ngx_http_cache_purge_state_ready(&main->state) ?
-                "true" :
-                "false",
+            ready ? "true" : "false", management ? "true" : "false",
             main->propagation, stats[0], stats[1], stats[2]);
         body.len = p - body.data;
 

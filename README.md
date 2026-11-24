@@ -516,7 +516,7 @@ A configuration reload (`nginx -s reload`) keeps the master process running and 
 
 Until the index is ready, a cache lookup in a purge-enabled location goes to the origin with cache status `MISS`. The request does not serve stale content or store the response. Locations with purge disabled retain their configured cache behavior.
 
-A `PURGE` request or operation-status lookup waits for the index to become ready within its existing 10-second processing timeout. A `202` response still requires a durable submission. The capabilities endpoint reports readiness without waiting.
+Once the manager opens the store, it can accept `PURGE` requests and serve operation-status lookups while it restores outstanding rules. `202` confirms that this task is durable and its rule has been published. The capabilities endpoint reports `management_ready` for the store and `ready` for cache hits. New selectors wait if recovery needs the remaining rule capacity. The management timeout remains 10 seconds.
 
 Reloads and restarts reuse the persistent index and resume recorded pending tasks. Without native cache-zone persistence, completed Invalidate operations no longer enforce their stricter stale-response restriction after a restart; affected entries follow ordinary nginx stale policy. This applies even after a graceful shutdown. Use native cache-zone persistence together with `cache_purge_state_zone state=...` when both cache state and purge rules must survive an orderly restart.
 

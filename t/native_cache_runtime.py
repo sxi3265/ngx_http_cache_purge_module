@@ -780,6 +780,12 @@ try:
     purge('invalidate', '/item', 2)
     state['fail'] = True
     expired = cached.read_bytes()
+    if args.public_module:
+        # Leave unfinished, durable jobs for the next manager to recover.
+        with ThreadPoolExecutor(6) as pool:
+            queued = list(pool.map(lambda i: accepted('delete', f'/recovery/{i}', i),
+                                   range(9200, 9296)))
+        assert all(response['status'] == 202 for response in queued)
     process.send_signal(signal.SIGQUIT)
     assert process.wait(10) == 0
     if args.state:
@@ -789,7 +795,8 @@ try:
             with (run / 'store/index.lock').open('a+b') as lease:
                 fcntl.flock(lease, fcntl.LOCK_EX)
                 process = start()
-                assert not json.loads(request('/management/capabilities')['body'])['ready']
+                cap = json.loads(request('/management/capabilities')['body'])
+                assert not cap['management_ready'] and not cap['ready'], cap
                 failed = request('/item')
                 assert (failed['status'], failed['cache']) == (500, 'MISS'), failed
                 assert cached.read_bytes() == expired
@@ -805,13 +812,21 @@ try:
                 pending = pool.submit(accepted, 'delete', '/unrelated-owner-test', 9100)
                 time.sleep(.15)
                 assert not pending.done(), 'purge acknowledged while the index store was locked'
-            assert pending.result(5)['status'] == 202
+            response = pending.result(5)
+            task = json.loads(response['body'])
+            assert response['status'] == 202 and task['durable'] and not task['ready'], response
+            response = progress(9100)
+            assert response['status'] == 200 and not json.loads(response['body'])['ready'], response
+            cap = json.loads(request('/management/capabilities')['body'])
+            assert cap['management_ready'] and not cap['ready'], cap
+            response = request(warm[0])
+            assert (response['cache'], response['body']) == ('MISS', 'body-v9'), response
         ready()
         for path in warm:
             response = request(path)
             assert (response['cache'], response['body']) == ('HIT', 'body-v1'), response
         state.update(fail=True, version=1)
-        checks.append('unready index forces managed MISS without stale or storage; purge waits for durable admission')
+        checks.append('unready index forces managed MISS without stale or storage; purge and status complete during recovery before cache HITs resume')
     else:
         process = start()
         ready()

@@ -13,6 +13,11 @@
 #define NGX_HTTP_CACHE_PURGE_STATE_LIMIT    256
 #define NGX_HTTP_CACHE_PURGE_FILE_BATCH     8
 
+#define NGX_HTTP_CACHE_PURGE_OFFLINE        0
+#define NGX_HTTP_CACHE_PURGE_READY          1
+#define NGX_HTTP_CACHE_PURGE_RESTORING      2
+#define NGX_HTTP_CACHE_PURGE_RESTORE_BUSY   3
+
 
 typedef struct ngx_http_cache_purge_rule_s  ngx_http_cache_purge_rule_t;
 
@@ -56,7 +61,7 @@ struct ngx_http_cache_purge_shared_s {
     ngx_atomic_t                      published;
     ngx_atomic_t                      before;
     ngx_atomic_t                      complex;
-    ngx_atomic_t                      ready;
+    ngx_atomic_t                      readiness;
     ngx_pid_t                         owner;
     ngx_queue_t                       rules;
     ngx_queue_t                       messages;
@@ -158,6 +163,8 @@ static int ngx_http_cache_purge_owner_tag(void *data,
 static int ngx_http_cache_purge_owner_records(ngx_http_cache_purge_owner_t *o);
 static int ngx_http_cache_purge_owner_execute(ngx_http_cache_purge_owner_t *o);
 static void *ngx_http_cache_purge_owner_thread(void *data);
+static ngx_uint_t ngx_http_cache_purge_owner_drain(
+    ngx_http_cache_purge_owner_t *o);
 static void ngx_http_cache_purge_owner_deliver(ngx_http_cache_purge_owner_t *o);
 
 
@@ -759,7 +766,7 @@ ngx_http_cache_purge_state_restore(ngx_http_cache_purge_state_t *state)
         }
     }
 
-    state->shared->ready = 0;
+    state->shared->readiness = NGX_HTTP_CACHE_PURGE_OFFLINE;
     state->shared->owner = 0;
     state->shared->collected = 0;
     ngx_http_cache_purge_state_index(state);
@@ -859,6 +866,14 @@ ngx_http_cache_purge_state_enqueue(ngx_http_cache_purge_state_t *state,
     shared = state->shared;
     ngx_shmtx_lock(&state->pool->mutex);
 
+    if (type == NGX_HTTP_CACHE_PURGE_SUBMIT
+        && shared->readiness == NGX_HTTP_CACHE_PURGE_RESTORE_BUSY
+        && ngx_http_cache_purge_state_find(state, work.data.job.id) == NULL)
+    {
+        ngx_shmtx_unlock(&state->pool->mutex);
+        return NGX_AGAIN;
+    }
+
     if (shared->message_count == NGX_HTTP_CACHE_PURGE_STATE_LIMIT
         || size > shared->capacity - shared->message_bytes)
     {
@@ -930,13 +945,28 @@ ngx_http_cache_purge_state_take(ngx_http_cache_purge_state_t *state,
     *out = NULL;
     ngx_shmtx_lock(&state->pool->mutex);
 
-    if (ngx_queue_empty(&state->shared->pending)) {
-        ngx_shmtx_unlock(&state->pool->mutex);
+    q = ngx_queue_head(&state->shared->pending);
 
+    /* TAG lookups depend on the complete rule set, catalog writes do not. */
+    if (state->shared->readiness == NGX_HTTP_CACHE_PURGE_RESTORING
+        || state->shared->readiness == NGX_HTTP_CACHE_PURGE_RESTORE_BUSY)
+    {
+        while (q != ngx_queue_sentinel(&state->shared->pending)) {
+            message = ngx_queue_data(q, ngx_http_cache_purge_message_t,
+                                     pending);
+            if (message->work.type != NGX_HTTP_CACHE_PURGE_LOOKUP) {
+                break;
+            }
+
+            q = ngx_queue_next(q);
+        }
+    }
+
+    if (q == ngx_queue_sentinel(&state->shared->pending)) {
+        ngx_shmtx_unlock(&state->pool->mutex);
         return NGX_DECLINED;
     }
 
-    q = ngx_queue_head(&state->shared->pending);
     message = ngx_queue_data(q, ngx_http_cache_purge_message_t, pending);
     ngx_queue_remove(q);
     message->state = 1;
@@ -1716,7 +1746,14 @@ ngx_http_cache_purge_channel_close(void *data)
 ngx_uint_t
 ngx_http_cache_purge_state_ready(ngx_http_cache_purge_state_t *state)
 {
-    return state->shared->ready;
+    return state->shared->readiness == NGX_HTTP_CACHE_PURGE_READY;
+}
+
+
+ngx_uint_t
+ngx_http_cache_purge_store_ready(ngx_http_cache_purge_state_t *state)
+{
+    return state->shared->readiness != NGX_HTTP_CACHE_PURGE_OFFLINE;
 }
 
 
@@ -2169,6 +2206,35 @@ ngx_http_cache_purge_owner_thread(void *data)
 }
 
 
+/* Make room for a durable rule before admitting more new selectors. */
+static ngx_uint_t
+ngx_http_cache_purge_owner_drain(ngx_http_cache_purge_owner_t *o)
+{
+    ngx_queue_t                  *q, *rules;
+    ngx_http_cache_purge_rule_t  *rule;
+
+    ngx_shmtx_lock(&o->state->pool->mutex);
+    o->state->shared->readiness = NGX_HTTP_CACHE_PURGE_RESTORE_BUSY;
+    rules = &o->state->shared->rules;
+
+    for (q = ngx_queue_head(rules); q != ngx_queue_sentinel(rules);
+         q = ngx_queue_next(q))
+    {
+        rule = ngx_queue_data(q, ngx_http_cache_purge_rule_t, queue);
+
+        if (rule->local) {
+            ngx_memcpy(o->current, rule->id, 16);
+            ngx_shmtx_unlock(&o->state->pool->mutex);
+            return 1;
+        }
+    }
+
+    ngx_shmtx_unlock(&o->state->pool->mutex);
+
+    return 0;
+}
+
+
 static void
 ngx_http_cache_purge_owner_deliver(ngx_http_cache_purge_owner_t *o)
 {
@@ -2209,7 +2275,8 @@ ngx_http_cache_purge_owner_deliver(ngx_http_cache_purge_owner_t *o)
         o->opened = o->result == 0;
         o->next_at = ngx_current_msec;
         if (o->result == NGX_HTTP_CACHE_ROCKSDB_BUSY) {
-            o->next_at += 100;
+            /* The previous owner releases the lock during the handoff. */
+            o->next_at += ngx_http_cache_purge_store_ready(o->state) ? 25 : 100;
 
         } else if (!o->opened) {
             o->next_at += 1000;
@@ -2220,7 +2287,7 @@ ngx_http_cache_purge_owner_deliver(ngx_http_cache_purge_owner_t *o)
             o->pending = 1;
             ngx_shmtx_lock(&o->state->pool->mutex);
             o->state->shared->owner = ngx_pid;
-            o->state->shared->ready = 0;
+            o->state->shared->readiness = NGX_HTTP_CACHE_PURGE_RESTORING;
             ngx_shmtx_unlock(&o->state->pool->mutex);
         }
         break;
@@ -2244,6 +2311,12 @@ ngx_http_cache_purge_owner_deliver(ngx_http_cache_purge_owner_t *o)
         if (o->result == 0 && job != NULL) {
             rc = ngx_http_cache_purge_state_install(o->state, job);
 
+            if (rc == NGX_BUSY && o->restoring) {
+                o->selected = ngx_http_cache_purge_owner_drain(o);
+                o->next_at = ngx_current_msec + (o->selected ? 0 : 100);
+                break;
+            }
+
             if (rc != NGX_OK) {
                 o->next_at = ngx_current_msec + 1000;
                 break;
@@ -2262,7 +2335,7 @@ ngx_http_cache_purge_owner_deliver(ngx_http_cache_purge_owner_t *o)
                 o->restoring = 0;
                 o->pending = o->restored;
                 ngx_memory_barrier();
-                o->state->shared->ready = 1;
+                o->state->shared->readiness = NGX_HTTP_CACHE_PURGE_READY;
             } else if (!o->after_set) {
                 o->pending = 0;
             }
@@ -2278,8 +2351,11 @@ ngx_http_cache_purge_owner_deliver(ngx_http_cache_purge_owner_t *o)
             ngx_http_cache_purge_state_finish(o->state, job->id);
         }
 
-        ngx_memcpy(o->after, o->current, 16);
-        o->after_set = 1;
+        if (!o->restoring) {
+            ngx_memcpy(o->after, o->current, 16);
+            o->after_set = 1;
+        }
+
         o->selected = 0;
         /* File cleanup may be slow; foreground workers must keep running. */
         o->next_at = ngx_current_msec + (o->result == 0 ? 50 : 1000);
@@ -2307,10 +2383,11 @@ ngx_http_cache_purge_owner_deliver(ngx_http_cache_purge_owner_t *o)
 static void
 ngx_http_cache_purge_owner_drive(ngx_http_cache_purge_owner_t *o)
 {
-    int         operation;
-    ngx_int_t   rc;
-    ngx_msec_t  delay;
-    ngx_uint_t  complete, queued;
+    int             operation;
+    ngx_int_t       rc;
+    ngx_msec_t      delay;
+    ngx_uint_t      complete, queued;
+    ngx_msec_int_t  retry;
 
     if (o->timer.timer_set) {
         ngx_del_timer(&o->timer);
@@ -2345,7 +2422,7 @@ ngx_http_cache_purge_owner_drive(ngx_http_cache_purge_owner_t *o)
         }
     } else if ((ngx_msec_int_t) (ngx_current_msec - o->maintain_at) >= 0) {
         operation = NGX_HTTP_CACHE_PURGE_OWNER_MAINTAIN;
-    } else if (o->pending && (o->restoring || o->quota >= 16)
+    } else if (o->pending && o->quota >= (o->restoring ? 1U : 16U)
                && (ngx_msec_int_t) (ngx_current_msec - o->next_at) >= 0)
     {
         operation = o->selected ? NGX_HTTP_CACHE_PURGE_OWNER_STEP :
@@ -2416,6 +2493,13 @@ ngx_http_cache_purge_owner_drive(ngx_http_cache_purge_owner_t *o)
                 && (ngx_msec_int_t) (ngx_current_msec - o->sweep_at) >= 0))
         {
             delay = 1;
+        }
+    }
+
+    if (!o->opened) {
+        retry = (ngx_msec_int_t) (o->next_at - ngx_current_msec);
+        if (retry > 0 && (ngx_msec_t) retry < delay) {
+            delay = (ngx_msec_t) retry;
         }
     }
 
@@ -2620,7 +2704,7 @@ ngx_http_cache_purge_owner_stop(ngx_http_cache_purge_owner_t *o)
     ngx_shmtx_lock(&o->state->pool->mutex);
 
     if (o->state->shared->owner == ngx_pid) {
-        o->state->shared->ready = 0;
+        o->state->shared->readiness = NGX_HTTP_CACHE_PURGE_OFFLINE;
         o->state->shared->owner = 0;
     }
 
