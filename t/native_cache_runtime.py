@@ -78,8 +78,6 @@ with tarfile.open(fileobj=io.BytesIO(archive)) as source:
         assert (build / entry.name).read_bytes() == source.extractfile(entry).read(), entry.name
 state_supported = args.extension and 'NGX_RESTY_SHM_PERSISTENCE' in (build / 'src/core/ngx_cycle.h').read_text()
 assert not args.state or state_supported, 'core has no shared memory persistence support'
-strict_invalidation = bool(re.search(r'^#define NGX_HTTP_CACHE_PURGE_CORE  +1$',
-                                     (build / 'src/http/ngx_http_cache.h').read_text(), re.M))
 inputs = ('ngx_http_cache_purge_files.c', 'ngx_http_cache_purge.h',
           'ngx_http_cache_purge_internal.h', 'rocksdb/ngx_http_cache_rocksdb.h',
           't/ngx_http_cache_purge_native_probe.c')
@@ -174,6 +172,15 @@ except subprocess.CalledProcessError:
     print((root / 'build.log').read_text()[-16000:], file=sys.stderr)
     raise
 
+
+auto_config = (build / 'objs/ngx_auto_config.h').read_text().splitlines()
+strict_invalidation = '#define NGX_HTTP_CACHE_PURGE_CORE  1' in auto_config
+cache_source = (build / 'src/http/ngx_http_file_cache.c').read_text().splitlines()
+assert strict_invalidation == (args.public_module
+                               and '#if (NGX_HTTP_CACHE_PURGE_CORE)' in cache_source)
+early_guard = '#define NGX_HTTP_CACHE_EARLY_GUARD_REQUIRED  1' in auto_config
+assert early_guard == (args.public_module and args.extension
+                       and '#if (NGX_HTTP_CACHE_EARLY_GUARD_REQUIRED)' in cache_source)
 
 state = {'fail': False, 'version': 1, 'calls': [], 'ranges': [], 'protocol_calls': []}
 slow_started = threading.Event()

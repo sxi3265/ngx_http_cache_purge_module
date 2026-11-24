@@ -559,7 +559,7 @@ python3 t/native_cache_runtime.py \
     --output /tmp/native-cache.json
 ```
 
-Use `--extension 1` with nginx-ext. Strict Invalidate support is detected from the applied core patch. `--slice` and `--protocols` add sliced caches and FastCGI/uwsgi/scgi coverage. `--expr` and `--proxy-filter` take paths to optional modules. The public suite uses the bundled key module for variant and slice identities. Sanitizer runs require `--sanitize` and backend libraries built with `CACHE_PURGE_STORE_SANITIZE=ON`.
+Use `--extension 1` with nginx-ext. The tests check strict Invalidate support against the generated build configuration. `--slice` and `--protocols` add sliced caches and FastCGI/uwsgi/scgi coverage. `--expr` and `--proxy-filter` take paths to optional modules. The public suite uses the bundled key module for variant and slice identities. Sanitizer runs require `--sanitize` and backend libraries built with `CACHE_PURGE_STORE_SANITIZE=ON`.
 
 With a persistence-capable nginx-ext build, `--state` also verifies saved native cache zones, the first request after restart, and retained propagation rules. The combined runner `t/persistent_runtime.py` accepts the same option with `--extension 1`.
 

@@ -1,15 +1,3 @@
---- a/src/http/ngx_http_cache.h
-+++ b/src/http/ngx_http_cache.h
-@@ -23,6 +23,9 @@
- #define NGX_HTTP_CACHE_REVALIDATED   6
- #define NGX_HTTP_CACHE_HIT           7
- #define NGX_HTTP_CACHE_SCARCE        8
-+
-+#define NGX_HTTP_CACHE_PURGE_CORE  1
-+
- 
- #define NGX_HTTP_CACHE_KEY_LEN       16
- #define NGX_HTTP_CACHE_ETAG_LEN      128
 --- a/src/http/ngx_http_file_cache.c
 +++ b/src/http/ngx_http_file_cache.c
 @@ -318,7 +318,7 @@

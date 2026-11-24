@@ -5,24 +5,23 @@ set -euo pipefail
 nginx_source="$(cd "${1:?Usage: apply-nginx-patches.sh <nginx-source>}" && pwd)"
 module_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-while read -r feature header patch_file version alternatives; do
-    version="${version:-1}"
-    if grep -q "^#define $feature  *$version$" "$nginx_source/$header"; then
-        continue
-    fi
-
-    if grep -q "^#define $feature " "$nginx_source/$header"; then
-        echo "Incompatible $feature; apply patches to a fresh nginx source tree" >&2
+while read -r feature source patches; do
+    if grep -q "^#define $feature " "$nginx_source/src/http/ngx_http_cache.h"; then
+        echo "Legacy $feature patch; apply patches to a fresh nginx source tree" >&2
         exit 1
     fi
 
-    read -r -a candidates <<< "$alternatives"
-    selected=""
+    if grep -Fqx "#if ($feature)" "$nginx_source/$source"; then
+        direction=--reverse
+    else
+        direction=--forward
+    fi
 
-    for candidate in "$patch_file" "${candidates[@]}"; do
-        if patch --dry-run --batch --forward --fuzz=0 \
-            -d "$nginx_source" -p1 < "$module_root/patches/$candidate" \
-            >/dev/null 2>&1
+    read -r -a candidates <<< "$patches"
+    selected=""
+    for candidate in "${candidates[@]}"; do
+        if patch --dry-run --force "$direction" --fuzz=0 -d "$nginx_source" -p1 \
+            < "$module_root/patches/$candidate" >/dev/null 2>&1
         then
             selected="$candidate"
             break
@@ -33,8 +32,9 @@ while read -r feature header patch_file version alternatives; do
         echo "No compatible $feature patch for this nginx source" >&2
         exit 1
     fi
-    patch_file="$selected"
 
-    patch --batch --forward --fuzz=0 -d "$nginx_source" -p1 \
-        < "$module_root/patches/$patch_file"
+    if [[ "$direction" == --forward ]]; then
+        patch --batch --forward --fuzz=0 -d "$nginx_source" -p1 \
+            < "$module_root/patches/$selected"
+    fi
 done < "$module_root/patches/series"
